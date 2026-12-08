@@ -237,6 +237,23 @@ func getNodeLabel(clientset *kubernetes.Clientset, nodeName, labelKey string) (b
 	return false, ""
 }
 
+// retryWithBackoff runs condition up to backoff.Steps times, using backoff.Cap
+// as the maximum delay between attempts. wait.ExponentialBackoff cannot be used
+// for this: it stops retrying as soon as the delay reaches Cap.
+func retryWithBackoff(backoff wait.Backoff, condition wait.ConditionFunc) error {
+	delay := backoff.Duration
+	for attempt := 1; ; attempt++ {
+		if done, err := condition(); err != nil || done {
+			return err
+		}
+		if attempt >= backoff.Steps {
+			return wait.ErrorInterrupted(nil)
+		}
+		time.Sleep(wait.Jitter(delay, backoff.Jitter))
+		delay = min(time.Duration(float64(delay)*backoff.Factor), backoff.Cap)
+	}
+}
+
 // LaunchPodWithRetries creates the pod object with exponential backoff based retries
 func LaunchPodWithRetries(clientset *kubernetes.Clientset, pod *corev1.Pod, namespace string) error {
 
@@ -260,7 +277,7 @@ func LaunchPodWithRetries(clientset *kubernetes.Clientset, pod *corev1.Pod, name
 	}
 
 	// 2. Execute the retry logic
-	err = wait.ExponentialBackoff(backoff, func() (bool, error) {
+	err = retryWithBackoff(backoff, func() (bool, error) {
 		ctx, cancel := context.WithTimeout(context.Background(), ctxTimeout)
 		defer cancel()
 
@@ -293,7 +310,7 @@ func WaitForKataRuntime(clientset *kubernetes.Clientset, nodeName string) error 
 	log.Printf("Monitoring node %s with exponential backoff...\n", nodeName)
 
 	// 2. Execute the retry logic
-	err := wait.ExponentialBackoff(backoff, func() (bool, error) {
+	err := retryWithBackoff(backoff, func() (bool, error) {
 		ctx, cancel := context.WithTimeout(context.Background(), ctxTimeout)
 		defer cancel()
 
@@ -332,8 +349,8 @@ func CheckAndDeleteCompletedPod(clientset *kubernetes.Clientset, name, namespace
 	}
 
 	// 2. Execute the retry loop
-	err := wait.ExponentialBackoffWithContext(context.Background(), backoff, func(innerCtx context.Context) (bool, error) {
-		pod, err := clientset.CoreV1().Pods(namespace).Get(innerCtx, name, metav1.GetOptions{})
+	err := retryWithBackoff(backoff, func() (bool, error) {
+		pod, err := clientset.CoreV1().Pods(namespace).Get(context.Background(), name, metav1.GetOptions{})
 		if err != nil {
 			// If the pod is gone, we stop retrying and return an error
 			return false, fmt.Errorf("error fetching GFD pod: %w", err)
@@ -345,7 +362,7 @@ func CheckAndDeleteCompletedPod(clientset *kubernetes.Clientset, name, namespace
 		if pod.Status.Phase == "Succeeded" {
 			log.Printf("GFD Pod %s completed. Deleting...", name)
 
-			err := clientset.CoreV1().Pods(namespace).Delete(innerCtx, name, metav1.DeleteOptions{})
+			err := clientset.CoreV1().Pods(namespace).Delete(context.Background(), name, metav1.DeleteOptions{})
 			if err != nil {
 				// If deletion fails, return false to retry deletion on the next step
 				return false, nil
